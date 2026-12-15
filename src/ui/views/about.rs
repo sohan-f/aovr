@@ -1,10 +1,10 @@
-use ratatui::{
-    prelude::*,
-    widgets::{Block, Paragraph},
+use super::super::{
+    components::*,
+    render::{Buffer, Line, Span},
+    theme::*,
 };
-
-use super::super::{components::*, theme::*};
 use crate::{app::App, keys};
+use alloc::vec::Vec;
 
 const HEAD_LINES: u16 = 14;
 const TIPS_LINES: u16 = 6;
@@ -17,28 +17,23 @@ pub fn content_len(is_virtual: bool) -> u16 {
         + if is_virtual { VIRTUAL_LINES } else { 0 }
 }
 
-pub fn draw(frame: &mut Frame<'_>, app: &mut App, crumb: Rect, body: Rect, foot: Rect) {
+pub fn draw(buf: &mut Buffer, app: &mut App, crumb: Rect, body: Rect, foot: Rect) {
     app.search_bar_area = None;
     app.search_clear_area = None;
-    render_breadcrumb(frame, "󰍹  About", "AOVR", crumb);
+    render_breadcrumb(buf, "\u{f0379}  About", "AOVR", crumb);
 
     let narrow = body.width < NARROW;
 
     let accent = |text| Span::styled(text, Style::default().fg(ACCENT));
-    let accent_hi_bold = |text| {
-        Span::styled(
-            text,
-            Style::default().fg(ACCENT_HI).add_modifier(Modifier::BOLD),
-        )
-    };
-    let fg_bold = |text| Span::styled(text, Style::default().fg(FG).add_modifier(Modifier::BOLD));
+    let accent_hi_bold = |text| Span::styled(text, Style::default().fg(ACCENT_HI).bold());
+    let fg_bold = |text| Span::styled(text, Style::default().fg(FG).bold());
     let fg_dim = |text| Span::styled(text, Style::default().fg(FG_DIM));
     let fg_mid = |text| Span::styled(text, Style::default().fg(FG_MID));
 
     let mut content: Vec<Line> = vec![
         Line::from(vec![
             Span::raw("  "),
-            accent("󰍜 "),
+            accent("\u{f035c} "),
             accent_hi_bold("AOVR"),
             fg_dim(" : Android Overlay Manager"),
         ]),
@@ -55,27 +50,30 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, crumb: Rect, body: Rect, foot:
         section_divider(),
         Line::from(vec![
             Span::raw("   "),
-            accent("󰅂 "),
+            accent("\u{f0142} "),
             fg_dim("Developer:  "),
             fg_bold("Sohan Ali"),
         ]),
         Line::from(vec![
             Span::raw("   "),
-            accent("󰅂 "),
+            accent("\u{f0142} "),
             fg_dim("Contact:    "),
-            fg_mid("sohanakndo019@gmail.com"),
+            fg_bold("sohanakndo019@gmail.com"),
         ]),
         Line::from(vec![
             Span::raw("   "),
-            accent("󰅂 "),
+            accent("\u{f0142} "),
             fg_dim("GitHub:     "),
-            Span::styled("󰊤 github.com/sohan-f/aovr", Style::default().fg(ACCENT_HI)),
+            Span::styled(
+                "\u{f02a4} github.com/sohan-f/aovr",
+                Style::default().fg(ACCENT_HI),
+            ),
         ]),
         Line::from(vec![
             Span::raw("   "),
-            accent("󰅂 "),
+            accent("\u{f0142} "),
             fg_dim("Stack:      "),
-            fg_mid("Rust • Ratatui • OMS (su) • MIT"),
+            fg_mid("Rust \u{2022} Crossterm \u{2022} OMS (su) \u{2022} MIT"),
         ]),
         section_divider(),
         section_divider(),
@@ -103,12 +101,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, crumb: Rect, body: Rect, foot:
         section_divider(),
         Line::from(vec![
             Span::raw("   "),
-            accent("󰅂 "),
+            accent("\u{f0142} "),
             fg_mid("Toggle overlays with Space, press Enter to execute su -c."),
         ]),
         Line::from(vec![
             Span::raw("   "),
-            accent("󰅂 "),
+            accent("\u{f0142} "),
             fg_mid("Broken overlays are highlighted and disabled."),
         ]),
     ]);
@@ -125,31 +123,37 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, crumb: Rect, body: Rect, foot:
             section_divider(),
             Line::from(vec![
                 Span::raw("   "),
-                accent("󰅂 "),
+                accent("\u{f0142} "),
                 fg_mid("Target list replayed from a bundled device capture."),
             ]),
             Line::from(vec![
                 Span::raw("   "),
-                accent("󰅂 "),
+                accent("\u{f0142} "),
                 fg_mid("Toggles update the in-memory list only; no device is touched."),
             ]),
         ]);
     }
     debug_assert_eq!(content.len() as u16, content_len(app.is_virtual()));
 
-    let block: Block = body_block();
-    let inner_area = block.inner(body);
-
+    let inner = body_inner(body);
     let total_lines = content.len() as u16;
-    let max_scroll = total_lines.saturating_sub(inner_area.height);
+    let max_scroll = total_lines.saturating_sub(inner.height);
     let scroll_pos = app.about_scroll.min(max_scroll);
 
-    frame.render_widget(
-        Paragraph::new(content).block(block).scroll((scroll_pos, 0)),
-        body,
-    );
+    for row in 0..inner.height {
+        let line_idx = scroll_pos.saturating_add(row) as usize;
+        if line_idx >= content.len() {
+            break;
+        }
+        buf.set_line(
+            inner.x,
+            inner.y.saturating_add(row),
+            &content[line_idx],
+            inner.width,
+        );
+    }
 
-    render_footer(frame, &app.status, keys::ABOUT, foot);
+    render_footer(buf, &app.status, keys::ABOUT, foot);
 }
 
 #[cfg(test)]

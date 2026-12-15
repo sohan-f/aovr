@@ -11,13 +11,12 @@ repository = "https://github.com/sohan-f/aovr"
 keywords = ["android", "overlay", "rro", "tui", "termux"]
 categories = ["command-line-utilities"]
 
-[dependencies]
-ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
-crossterm = "0.29.0"
-
 [features]
 default = ["virtual"]
 virtual = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aovr_nostd)'] }
 
 [profile.dev]
 opt-level = 1

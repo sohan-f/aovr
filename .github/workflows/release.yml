@@ -50,6 +50,8 @@ jobs:
       - name: Build Binary for Android (aarch64)
         run: |
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${{ steps.ndk.outputs.linker }}"
+          # Static no-std/no-libc build (raw syscalls, no crt/libc).
+          export RUSTFLAGS="-C link-arg=-nostdlib -C link-arg=-static -C link-arg=-Wl,-z,max-page-size=16384 --cfg aovr_nostd"
           cargo build --locked --release --no-default-features --target aarch64-linux-android
 
       - name: Verify release binary is virtual-free

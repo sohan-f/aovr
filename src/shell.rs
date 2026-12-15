@@ -1,16 +1,16 @@
 //! Runs `cmd overlay` via su on a device, or replays a recorded list
 //! ("virtual mode") on hosts that are not Android.
 
-use std::{
-    env,
-    ffi::{OsStr, OsString},
-    io,
-    process::{Command, Output},
+use alloc::{
+    format,
+    string::{String, ToString},
 };
-#[cfg(feature = "virtual")]
-use std::{fs, path::PathBuf};
 
-use crate::parsers::{self, Targets};
+use crate::{
+    error::{Error, Result},
+    parsers::{self, Targets},
+    sys::{self, Output},
+};
 
 /// Root helper used before running `cmd overlay`.
 #[cfg(target_os = "android")]
@@ -26,14 +26,14 @@ const TARGETS_FILE_ENV: &str = "AOVR_TARGETS_FILE";
 #[cfg(feature = "virtual")]
 const BUNDLED_VIRTUAL_LIST: &str = include_str!("../assets/virtual_targets.txt");
 
-/// `cmd` prints these on binder failure — even when it exits 0, so exit
+/// `cmd` prints these on binder failure, even when it exits 0, so exit
 /// status alone is not a reliable failure signal.
 const CMD_FAILURE_MARKERS: [&str; 2] = ["Failure calling service", "Can't find service"];
 
 #[derive(Debug)]
 pub enum Backend {
     /// Real device: `su -c "cmd overlay …"` via the given root helper.
-    Su(OsString),
+    Su(String),
     /// Replayed list; toggles stay in-memory. Dev builds only.
     #[cfg(feature = "virtual")]
     Virtual(VirtualStore),
@@ -51,7 +51,7 @@ pub struct VirtualStore {
 #[cfg(feature = "virtual")]
 enum VirtualSource {
     Bundled,
-    File(PathBuf),
+    File(String),
 }
 
 impl Default for Backend {
@@ -84,7 +84,7 @@ impl VirtualStore {
 
     /// Read lazily on the first `list()`; a failed read stays unread so a
     /// retry (`r`) re-attempts it, like a real device load.
-    fn file(path: PathBuf) -> Self {
+    fn file(path: String) -> Self {
         Self {
             source: VirtualSource::File(path),
             targets: Targets::default(),
@@ -92,12 +92,11 @@ impl VirtualStore {
         }
     }
 
-    fn list(&mut self) -> io::Result<Targets> {
+    fn list(&mut self) -> Result<Targets> {
         if !self.loaded {
             if let VirtualSource::File(path) = &self.source {
-                let bytes = fs::read(path).map_err(|err| {
-                    io::Error::other(format!("virtual target list '{}': {err}", path.display()))
-                })?;
+                let bytes = sys::read_file(path)
+                    .map_err(|err| Error::new(format!("virtual target list '{path}': {err}")))?;
                 self.targets = parsers::parse_overlays(&bytes);
             }
             self.loaded = true;
@@ -105,10 +104,10 @@ impl VirtualStore {
         Ok(self.targets.clone())
     }
 
-    fn set_overlay(&mut self, enabled: bool, overlay: &str) -> io::Result<()> {
+    fn set_overlay(&mut self, enabled: bool, overlay: &str) -> Result<()> {
         for store in self.targets.values_mut() {
             if store.broken.iter().any(|name| name == overlay) {
-                return Err(io::Error::other(format!(
+                return Err(Error::new(format!(
                     "{overlay} is broken; refusing to toggle"
                 )));
             }
@@ -130,7 +129,7 @@ impl VirtualStore {
                 }
             }
         }
-        Err(io::Error::other(format!(
+        Err(Error::new(format!(
             "{overlay} not found in virtual target list"
         )))
     }
@@ -148,15 +147,15 @@ impl Backend {
     }
 
     pub fn from_env() -> Self {
-        Self::from_env_impl(|key| env::var_os(key), cfg!(target_os = "android"))
+        Self::from_env_impl(sys::getenv, cfg!(target_os = "android"))
     }
 
     /// Priority: `AOVR_TARGETS_FILE` > (`AOVR_SU` set or Android) > bundled
     /// virtual list.
     #[cfg(feature = "virtual")]
-    fn from_env_impl(get: impl Fn(&str) -> Option<OsString>, android: bool) -> Self {
+    fn from_env_impl(get: impl Fn(&str) -> Option<String>, android: bool) -> Self {
         if let Some(path) = get(TARGETS_FILE_ENV).filter(|value| !value.is_empty()) {
-            return Self::Virtual(VirtualStore::file(PathBuf::from(path)));
+            return Self::Virtual(VirtualStore::file(path));
         }
 
         let su = get(SU_ENV_VAR).filter(|value| !value.is_empty());
@@ -168,7 +167,7 @@ impl Backend {
     }
 
     #[cfg(not(feature = "virtual"))]
-    fn from_env_impl(get: impl Fn(&str) -> Option<OsString>, _android: bool) -> Self {
+    fn from_env_impl(get: impl Fn(&str) -> Option<String>, _android: bool) -> Self {
         let su = get(SU_ENV_VAR).filter(|value| !value.is_empty());
         Self::Su(su.unwrap_or_else(|| DEFAULT_SU.into()))
     }
@@ -180,7 +179,7 @@ impl Backend {
         return false;
     }
 
-    pub fn list(&mut self) -> io::Result<Targets> {
+    pub fn list(&mut self) -> Result<Targets> {
         match self {
             Self::Su(bin) => {
                 let output = run_su(bin, "cmd overlay list")?;
@@ -191,7 +190,7 @@ impl Backend {
         }
     }
 
-    pub fn set_overlay(&mut self, enabled: bool, overlay: &str) -> io::Result<()> {
+    pub fn set_overlay(&mut self, enabled: bool, overlay: &str) -> Result<()> {
         match self {
             Self::Su(bin) => {
                 let action = if enabled { "enable" } else { "disable" };
@@ -200,7 +199,7 @@ impl Backend {
                     &format!("cmd overlay {action} {}", shell_quote(overlay)),
                 )?;
                 match command_failure(&output) {
-                    Some(msg) => Err(io::Error::other(format!("{action} failed: {msg}"))),
+                    Some(msg) => Err(Error::new(format!("{action} failed: {msg}"))),
                     None => Ok(()),
                 }
             }
@@ -210,17 +209,13 @@ impl Backend {
     }
 }
 
-fn launch_error(bin: &OsStr, err: io::Error) -> io::Error {
-    let bin = bin.to_string_lossy();
-    if err.kind() == io::ErrorKind::NotFound {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "root helper '{bin}' not found — AOVR needs a rooted device (Magisk/KernelSU), or set ${SU_ENV_VAR}"
-            ),
-        )
+fn launch_error(bin: &str, err: &Error) -> Error {
+    if err.is_not_found() {
+        Error::new(format!(
+            "root helper '{bin}' not found; AOVR needs a rooted device (Magisk/KernelSU), or set ${SU_ENV_VAR}"
+        ))
     } else {
-        io::Error::other(format!("failed to run '{bin}': {err}"))
+        Error::new(format!("failed to run '{bin}': {err}"))
     }
 }
 
@@ -272,19 +267,15 @@ pub(crate) fn command_failure(output: &Output) -> Option<String> {
     None
 }
 
-pub(crate) fn targets_from_output(output: &Output) -> io::Result<Targets> {
+pub(crate) fn targets_from_output(output: &Output) -> Result<Targets> {
     if let Some(msg) = command_failure(output) {
-        return Err(io::Error::other(msg));
+        return Err(Error::new(msg));
     }
     Ok(parsers::parse_overlays(&output.stdout))
 }
 
-fn run_su(bin: &OsStr, script: &str) -> io::Result<Output> {
-    Command::new(bin)
-        .arg("-c")
-        .arg(script)
-        .output()
-        .map_err(|err| launch_error(bin, err))
+fn run_su(bin: &str, script: &str) -> Result<Output> {
+    sys::run_command(bin, &["-c", script]).map_err(|err| launch_error(bin, &err))
 }
 
 fn shell_quote(value: &str) -> String {
@@ -302,7 +293,7 @@ fn shell_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::unix::process::ExitStatusExt, process::Output};
+    use crate::sys::ExitStatus;
 
     /// Byte-exact capture from a real Android device.
     const DEVICE_FAILURE: &str = include_str!("../tests/fixtures/device_cmd_failure.txt");
@@ -311,7 +302,7 @@ mod tests {
     /// `ExitStatus::from_raw` takes a Unix wait status: `(code << 8)`.
     fn output(raw: i32, stdout: &str, stderr: &str) -> Output {
         Output {
-            status: std::process::ExitStatus::from_raw(raw),
+            status: ExitStatus::from_raw(raw),
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         }
@@ -439,13 +430,12 @@ mod tests {
     #[test]
     #[cfg(feature = "virtual")]
     fn backend_selection_priority() {
-        let targets_file =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/virtual_targets.txt");
+        let targets_file = format!("{}/assets/virtual_targets.txt", env!("CARGO_MANIFEST_DIR"));
 
         let mut backend = Backend::from_env_impl(
             |key| match key {
-                TARGETS_FILE_ENV => Some(targets_file.clone().into_os_string()),
-                SU_ENV_VAR => Some("/x/su".into()),
+                TARGETS_FILE_ENV => Some(targets_file.clone()),
+                SU_ENV_VAR => Some("/x/su".to_string()),
                 _ => None,
             },
             true,
@@ -456,8 +446,10 @@ mod tests {
         let backend = Backend::from_env_impl(|_| None, true);
         assert!(matches!(backend, Backend::Su(_)));
 
-        let backend =
-            Backend::from_env_impl(|key| (key == SU_ENV_VAR).then(|| "/x/su".into()), false);
+        let backend = Backend::from_env_impl(
+            |key| (key == SU_ENV_VAR).then(|| "/x/su".to_string()),
+            false,
+        );
         assert!(matches!(backend, Backend::Su(_)));
 
         let backend = Backend::from_env_impl(|_| None, false);
@@ -467,8 +459,10 @@ mod tests {
     #[test]
     #[cfg(not(feature = "virtual"))]
     fn backend_is_always_su() {
-        let backend =
-            Backend::from_env_impl(|key| (key == SU_ENV_VAR).then(|| "/x/su".into()), false);
+        let backend = Backend::from_env_impl(
+            |key| (key == SU_ENV_VAR).then(|| "/x/su".to_string()),
+            false,
+        );
         assert!(matches!(backend, Backend::Su(_)));
 
         let backend = Backend::from_env_impl(|_| None, true);
@@ -480,7 +474,7 @@ mod tests {
     #[cfg(feature = "virtual")]
     fn missing_targets_file_is_a_friendly_error() {
         let mut backend = Backend::from_env_impl(
-            |key| (key == TARGETS_FILE_ENV).then(|| "/nonexistent/list.txt".into()),
+            |key| (key == TARGETS_FILE_ENV).then(|| "/nonexistent/list.txt".to_string()),
             false,
         );
         assert!(backend.is_virtual());

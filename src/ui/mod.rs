@@ -1,34 +1,37 @@
 pub mod components;
+pub mod render;
 pub mod theme;
 pub mod views;
 
-use ratatui::{prelude::*, widgets::Block};
+pub use render::{Buffer, Renderer};
 
-use components::draw_header_banner;
-use theme::PANEL_BG;
+use theme::Rect;
 
 use crate::{app::App, screens::Screen};
 
-pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
-    let area = frame.area();
-
-    frame.render_widget(Block::default().bg(PANEL_BG), area);
-
+pub fn draw(buf: &mut Buffer, app: &mut App, area: Rect) {
     let banner_h = if area.height >= 22 { 3 } else { 1 };
+    let banner_h = banner_h.min(area.height);
+    let crumb_h = 1.min(area.height.saturating_sub(banner_h));
+    let rest = area.height.saturating_sub(banner_h + crumb_h);
+    let foot_h = 3.min(rest);
 
-    let chunks = Layout::vertical([
-        Constraint::Length(banner_h),
-        Constraint::Length(1),
-        Constraint::Fill(1),
-        Constraint::Length(3),
-    ])
-    .split(area);
+    let banner = Rect::new(area.x, area.y, area.width, banner_h);
+    let crumb = Rect::new(area.x, area.y.saturating_add(banner_h), area.width, crumb_h);
+    let body_y = crumb.y.saturating_add(crumb.height);
+    let body = Rect::new(area.x, body_y, area.width, rest - foot_h);
+    let foot = Rect::new(
+        area.x,
+        body_y.saturating_add(body.height),
+        area.width,
+        foot_h,
+    );
 
-    draw_header_banner(frame, chunks[0], banner_h == 3);
+    components::draw_header_banner(buf, banner, banner_h == 3);
 
     match app.screen {
-        Screen::Targets => views::targets::draw(frame, app, chunks[1], chunks[2], chunks[3]),
-        Screen::Detail => views::detail::draw(frame, app, chunks[1], chunks[2], chunks[3]),
-        Screen::About => views::about::draw(frame, app, chunks[1], chunks[2], chunks[3]),
+        Screen::Targets => views::targets::draw(buf, app, crumb, body, foot),
+        Screen::Detail => views::detail::draw(buf, app, crumb, body, foot),
+        Screen::About => views::about::draw(buf, app, crumb, body, foot),
     }
 }

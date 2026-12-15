@@ -1,4 +1,8 @@
-use std::collections::HashMap;
+use alloc::{
+    collections::BTreeMap,
+    string::{String, ToString},
+    vec::Vec,
+};
 
 #[derive(Debug, Default, Clone)]
 pub struct TargetOverlays {
@@ -13,7 +17,7 @@ impl TargetOverlays {
     }
 }
 
-pub type Targets = HashMap<String, TargetOverlays>;
+pub type Targets = BTreeMap<String, TargetOverlays>;
 
 /// Bucket for overlay lines printed before any target header
 /// (`cmd overlay list <pkg>` omits the header).
@@ -37,7 +41,7 @@ fn status_prefix(line: &str) -> Option<(State, &str)> {
     .filter(|(_, name)| !name.is_empty())
 }
 
-/// Plausible Android package name — keeps tooling noise (e.g. the real-device
+/// Plausible Android package name; keeps tooling noise (e.g. the real-device
 /// `cmd: Failure calling service …` line) from becoming a bogus target. No dot
 /// required: the `android` framework package has none.
 fn is_package_name(s: &str) -> bool {
@@ -58,15 +62,18 @@ pub fn parse_overlays(bytes: &[u8]) -> Targets {
         .filter(|line| !line.is_empty())
         .collect();
 
-    let mut map: Targets = HashMap::new();
+    let mut map: Targets = BTreeMap::new();
     let mut target: Option<String> = None;
 
     for (index, line) in lines.iter().enumerate() {
         if let Some((state, name)) = status_prefix(line) {
-            let key = target
-                .clone()
-                .unwrap_or_else(|| UNGROUPED_TARGET.to_string());
-            let entry = map.entry(key).or_default();
+            // Borrow the current target instead of cloning it per overlay;
+            // only a first-seen key pays for the owned copy.
+            let key: &str = target.as_deref().unwrap_or(UNGROUPED_TARGET);
+            let entry = match map.get_mut(key) {
+                Some(entry) => entry,
+                None => map.entry(key.to_string()).or_default(),
+            };
             match state {
                 State::Enabled => entry.enabled.push(name.to_string()),
                 State::Disabled => entry.disabled.push(name.to_string()),

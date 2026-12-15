@@ -1,69 +1,86 @@
-use ratatui::{prelude::*, widgets::Paragraph};
-
-use super::super::{components::*, theme::*};
+use super::super::{
+    components::*,
+    render::{Buffer, Line, Span},
+    theme::*,
+};
 use crate::{
-    app::{App, OverlayRow, SEARCH_BAR_H, SEARCH_GAP_H},
+    app::{App, OverlayRow},
     keys,
+};
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec::Vec,
 };
 
 struct SectionRange {
-    header: Line<'static>,
+    header: Line,
     start_line: usize,
     end_line: usize,
 }
 
-pub fn draw(frame: &mut Frame<'_>, app: &mut App, crumb: Rect, body: Rect, foot: Rect) {
+fn draw_lines(buf: &mut Buffer, area: Rect, lines: &[Line], scroll: usize) {
+    for row in 0..area.height {
+        let line_idx = scroll + row as usize;
+        if line_idx >= lines.len() {
+            break;
+        }
+        buf.set_line(
+            area.x,
+            area.y.saturating_add(row),
+            &lines[line_idx],
+            area.width,
+        );
+    }
+}
+
+pub fn draw(buf: &mut Buffer, app: &mut App, crumb: Rect, body: Rect, foot: Rect) {
     let Some(target_name) = app.current_target_name().map(str::to_string) else {
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(""),
-                Line::from(vec![
+        let inner = body_inner(body);
+        if inner.height > 1 {
+            buf.set_line(
+                inner.x,
+                inner.y.saturating_add(1),
+                &Line::from(vec![
                     Span::styled("  \u{f02fd} ", Style::default().fg(FG_DIM)),
                     Span::styled("No targets loaded.", Style::default().fg(FG_MID)),
                 ]),
-            ])
-            .block(body_block()),
-            body,
-        );
+                inner.width,
+            );
+        }
         return;
     };
 
     #[cfg(feature = "virtual")]
     let right = if app.is_virtual() {
-        "virtual · overlays"
+        "virtual \u{b7} overlays"
     } else {
         "overlays"
     };
     #[cfg(not(feature = "virtual"))]
     let right = "overlays";
-    render_breadcrumb(frame, &format!("\u{f004d}  {target_name}"), right, crumb);
+    render_breadcrumb(buf, &format!("\u{f004d}  {target_name}"), right, crumb);
 
     let actionable = app.visible_overlays();
     let broken = app.visible_broken();
 
-    let [_, search_area, list_area] = Layout::vertical([
-        Constraint::Length(SEARCH_GAP_H),
-        Constraint::Length(SEARCH_BAR_H),
-        Constraint::Fill(1),
-    ])
-    .areas(body);
+    let (search_area, list_area) = search_split(body);
     app.search_bar_area = Some(search_area);
-    draw_search_bar(frame, app, search_area, "overlays", actionable.len());
+    draw_search_bar(buf, app, search_area, "overlays", actionable.len());
 
-    let enabled_rows: Vec<(usize, &OverlayRow)> = actionable
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.enabled)
-        .collect();
-    let disabled_rows: Vec<(usize, &OverlayRow)> = actionable
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| !r.enabled)
-        .collect();
+    let mut enabled_rows: Vec<(usize, &OverlayRow)> = Vec::new();
+    let mut disabled_rows: Vec<(usize, &OverlayRow)> = Vec::new();
+    for pair in actionable.iter().enumerate() {
+        if pair.1.enabled {
+            enabled_rows.push(pair);
+        } else {
+            disabled_rows.push(pair);
+        }
+    }
 
-    let mut lines: Vec<Line> = Vec::new();
+    let mut lines: Vec<Line> = Vec::with_capacity(actionable.len() + broken.len() + 6);
     let mut selected_line_idx: Option<usize> = None;
-    let mut sections: Vec<SectionRange> = Vec::new();
+    let mut sections: Vec<SectionRange> = Vec::with_capacity(3);
 
     let mut append_section = |icon: &'static str,
                               title: &'static str,
@@ -110,12 +127,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, crumb: Rect, body: Rect, foot:
         lines.push(section_divider());
         for name in &broken {
             lines.push(Line::from(vec![
-                Span::styled("   ", Style::default()),
+                Span::raw("   "),
                 Span::styled("\u{f0026} ", Style::default().fg(C_ERR)),
-                Span::styled(
-                    format!("  {name}"),
-                    Style::default().fg(C_ERR).add_modifier(Modifier::DIM),
-                ),
+                Span::styled(format!("  {name}"), Style::default().fg(C_ERR).dim()),
             ]));
         }
         sections.push(SectionRange {
@@ -137,9 +151,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, crumb: Rect, body: Rect, foot:
         ]));
     }
 
-    let block = body_block();
-    let inner_area = block.inner(list_area);
-    let view_h = inner_area.height as usize;
+    let inner = body_inner(list_area);
+    let view_h = inner.height as usize;
 
     let mut scroll = app.detail_scroll as usize;
 
@@ -174,22 +187,20 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, crumb: Rect, body: Rect, foot:
             .find(|s| scroll > s.start_line && scroll < s.end_line)
             .unwrap_or(sec);
 
-        let [sticky_area, scroll_area] =
-            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner_area);
-
-        frame.render_widget(&block, list_area);
-        frame.render_widget(Paragraph::new(final_sticky.header.clone()), sticky_area);
-        frame.render_widget(
-            Paragraph::new(lines).scroll((scroll as u16, 0)),
-            scroll_area,
-        );
+        if inner.height > 0 {
+            buf.set_line(inner.x, inner.y, &final_sticky.header, inner.width);
+        }
+        if inner.height > 1 {
+            let scroll_area = Rect::new(
+                inner.x,
+                inner.y.saturating_add(1),
+                inner.width,
+                inner.height.saturating_sub(1),
+            );
+            draw_lines(buf, scroll_area, &lines, scroll);
+        }
     } else {
-        frame.render_widget(
-            Paragraph::new(lines)
-                .block(block)
-                .scroll((scroll as u16, 0)),
-            list_area,
-        );
+        draw_lines(buf, inner, &lines, scroll);
     }
 
     let narrow = list_area.width < NARROW;
@@ -198,5 +209,5 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, crumb: Rect, body: Rect, foot:
     } else {
         keys::DETAIL_WIDE
     };
-    render_search_footer(frame, app, hints, foot);
+    render_search_footer(buf, app, hints, foot);
 }

@@ -1,15 +1,17 @@
-use std::{
-    io,
-    time::{Duration, Instant},
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
 };
+use core::time::Duration;
 
 use crate::{
+    error::Result,
     parsers::{TargetOverlays, Targets},
     screens::Screen,
     shell,
+    sys::Monotonic,
+    ui::theme::Rect,
 };
-
-use ratatui::layout::Rect;
 
 pub const CHROME_ROWS: u16 = 5;
 pub const SEARCH_BAR_H: u16 = 3;
@@ -19,6 +21,44 @@ pub const SEARCH_GAP_H: u16 = 1;
 pub struct OverlayRow {
     pub name: String,
     pub enabled: bool,
+}
+
+/// Smart-case query compiled once per filter pass.
+enum SearchNeedle<'a> {
+    Empty,
+    Sensitive(&'a str),
+    Insensitive(String),
+}
+
+impl<'a> SearchNeedle<'a> {
+    fn new(query: &'a str) -> Self {
+        if query.is_empty() {
+            Self::Empty
+        } else if query.chars().any(|c| c.is_uppercase()) {
+            Self::Sensitive(query)
+        } else {
+            Self::Insensitive(query.to_lowercase())
+        }
+    }
+
+    fn matches(&self, haystack: &str) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Sensitive(needle) => haystack.contains(needle),
+            Self::Insensitive(needle) => {
+                // Package names are ASCII, so this path needs no allocation;
+                // anything else keeps the original Unicode lowercasing.
+                if haystack.is_ascii() && needle.is_ascii() && !needle.is_empty() {
+                    haystack
+                        .as_bytes()
+                        .windows(needle.len())
+                        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+                } else {
+                    haystack.to_lowercase().contains(needle.as_str())
+                }
+            }
+        }
+    }
 }
 
 pub struct App {
@@ -32,7 +72,7 @@ pub struct App {
     pub status: String,
     /// Shown until replaced instead of expiring after a few seconds.
     pub status_persistent: bool,
-    pub status_expires_at: Option<Instant>,
+    pub status_expires_at: Option<Monotonic>,
     pub detail_scroll: u16,
     pub about_scroll: u16,
     pub target_search: String,
@@ -134,71 +174,103 @@ impl App {
 
         self.selected_target = self
             .selected_target
-            .min(self.visible_target_indices().len().saturating_sub(1));
+            .min(self.visible_target_count().saturating_sub(1));
 
-        let max_overlay = self.visible_overlays().len().saturating_sub(1);
+        let max_overlay = self.visible_overlay_count().saturating_sub(1);
         self.selected_overlay = self.selected_overlay.min(max_overlay);
     }
 
-    fn matches(haystack: &str, needle: &str) -> bool {
-        if needle.is_empty() {
-            return true;
-        }
-        if needle.chars().any(|c| c.is_uppercase()) {
-            haystack.contains(needle)
-        } else {
-            haystack.to_lowercase().contains(&needle.to_lowercase())
-        }
-    }
-
-    fn target_has_match(target: &TargetOverlays, needle: &str) -> bool {
+    fn target_has_match(target: &TargetOverlays, needle: &SearchNeedle) -> bool {
         target
             .enabled
             .iter()
             .chain(target.disabled.iter())
             .chain(target.broken.iter())
-            .any(|name| Self::matches(name, needle))
+            .any(|name| needle.matches(name))
+    }
+
+    fn target_visible(&self, name: &str, needle: &SearchNeedle) -> bool {
+        needle.matches(name)
+            || self
+                .targets
+                .get(name)
+                .is_some_and(|t| Self::target_has_match(t, needle))
     }
 
     pub fn visible_target_indices(&self) -> Vec<usize> {
+        let needle = SearchNeedle::new(&self.target_search);
         self.target_order
             .iter()
             .enumerate()
-            .filter(|(_, name)| {
-                Self::matches(name, &self.target_search)
-                    || self
-                        .targets
-                        .get(*name)
-                        .is_some_and(|t| Self::target_has_match(t, &self.target_search))
-            })
+            .filter(|(_, name)| self.target_visible(name, &needle))
             .map(|(i, _)| i)
             .collect()
     }
 
+    /// Number of visible targets, without allocating the index list.
+    pub fn visible_target_count(&self) -> usize {
+        let needle = SearchNeedle::new(&self.target_search);
+        self.target_order
+            .iter()
+            .filter(|name| self.target_visible(name, &needle))
+            .count()
+    }
+
     pub fn visible_overlays(&self) -> Vec<OverlayRow> {
+        let needle = SearchNeedle::new(&self.overlay_search);
         self.actionable_overlays()
             .into_iter()
-            .filter(|row| Self::matches(&row.name, &self.overlay_search))
+            .filter(|row| needle.matches(&row.name))
             .collect()
     }
 
+    /// Number of visible actionable overlays, without cloning their names.
+    pub fn visible_overlay_count(&self) -> usize {
+        let Some(target) = self.current_target() else {
+            return 0;
+        };
+        let needle = SearchNeedle::new(&self.overlay_search);
+        target
+            .enabled
+            .iter()
+            .chain(target.disabled.iter())
+            .filter(|name| needle.matches(name))
+            .count()
+    }
+
+    /// Visit each visible actionable overlay by reference, enabled first.
+    fn for_each_visible_overlay(&self, mut visit: impl FnMut(&str, bool)) {
+        let Some(target) = self.current_target() else {
+            return;
+        };
+        let needle = SearchNeedle::new(&self.overlay_search);
+        for name in &target.enabled {
+            if needle.matches(name) {
+                visit(name, true);
+            }
+        }
+        for name in &target.disabled {
+            if needle.matches(name) {
+                visit(name, false);
+            }
+        }
+    }
+
     pub fn visible_broken(&self) -> Vec<String> {
+        let needle = SearchNeedle::new(&self.overlay_search);
         self.broken_overlays()
             .into_iter()
-            .filter(|name| Self::matches(name, &self.overlay_search))
+            .filter(|name| needle.matches(name))
             .collect()
     }
 
     pub fn search_bar_hit(&self, x: u16, y: u16) -> bool {
-        self.search_bar_area.is_some_and(|area| {
-            x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height
-        })
+        self.search_bar_area.is_some_and(|area| area.contains(x, y))
     }
 
     pub fn search_clear_hit(&self, x: u16, y: u16) -> bool {
-        self.search_clear_area.is_some_and(|area| {
-            x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height
-        })
+        self.search_clear_area
+            .is_some_and(|area| area.contains(x, y))
     }
 
     pub fn active_search_query(&self) -> &str {
@@ -222,9 +294,19 @@ impl App {
     pub fn search_has_matches(&self) -> bool {
         match self.screen {
             Screen::Detail => {
-                !self.visible_overlays().is_empty() || !self.visible_broken().is_empty()
+                if self.visible_overlay_count() > 0 {
+                    return true;
+                }
+                let needle = SearchNeedle::new(&self.overlay_search);
+                self.current_target()
+                    .is_some_and(|t| t.broken.iter().any(|name| needle.matches(name)))
             }
-            _ => !self.visible_target_indices().is_empty(),
+            _ => {
+                let needle = SearchNeedle::new(&self.target_search);
+                self.target_order
+                    .iter()
+                    .any(|name| self.target_visible(name, &needle))
+            }
         }
     }
 
@@ -267,10 +349,17 @@ impl App {
     }
 
     pub fn current_target_name(&self) -> Option<&str> {
-        let indices = self.visible_target_indices();
-        indices
-            .get(self.selected_target)
-            .map(|&i| self.target_order[i].as_str())
+        let needle = SearchNeedle::new(&self.target_search);
+        let mut seen = 0;
+        for name in &self.target_order {
+            if self.target_visible(name, &needle) {
+                if seen == self.selected_target {
+                    return Some(name.as_str());
+                }
+                seen += 1;
+            }
+        }
+        None
     }
 
     pub fn current_target(&self) -> Option<&TargetOverlays> {
@@ -307,12 +396,15 @@ impl App {
 
     pub fn enter_detail(&mut self) {
         let query = self.target_search.clone();
-        let overlay_match = !query.is_empty()
-            && self
-                .current_target()
-                .is_some_and(|t| Self::target_has_match(t, &query));
+        let overlay_match = if query.is_empty() {
+            false
+        } else {
+            let needle = SearchNeedle::new(&query);
+            self.current_target()
+                .is_some_and(|t| Self::target_has_match(t, &needle))
+        };
         self.overlay_search = if overlay_match { query } else { String::new() };
-        let max = self.visible_overlays().len().saturating_sub(1);
+        let max = self.visible_overlay_count().saturating_sub(1);
         if self.selected_overlay > max {
             self.selected_overlay = 0;
         }
@@ -339,7 +431,7 @@ impl App {
     }
 
     pub fn page_target_down(&mut self, page: u16) {
-        let len = self.visible_target_indices().len();
+        let len = self.visible_target_count();
         if len > 0 {
             self.selected_target = (self.selected_target + page as usize).min(len - 1);
         }
@@ -352,7 +444,7 @@ impl App {
     }
 
     pub fn select_target_last(&mut self) {
-        self.selected_target = self.visible_target_indices().len().saturating_sub(1);
+        self.selected_target = self.visible_target_count().saturating_sub(1);
         self.after_target_jump();
     }
 
@@ -375,7 +467,7 @@ impl App {
     }
 
     pub fn page_overlay_down(&mut self, page: u16) {
-        let max = self.visible_overlays().len().saturating_sub(1);
+        let max = self.visible_overlay_count().saturating_sub(1);
         self.selected_overlay = (self.selected_overlay + page as usize).min(max);
     }
 
@@ -384,23 +476,34 @@ impl App {
     }
 
     pub fn select_overlay_last(&mut self) {
-        self.selected_overlay = self.visible_overlays().len().saturating_sub(1);
+        self.selected_overlay = self.visible_overlay_count().saturating_sub(1);
     }
 
-    pub fn apply_selected_overlay(&mut self) -> io::Result<()> {
+    pub fn apply_selected_overlay(&mut self) -> Result<()> {
         let target_name = match self.current_target_name() {
             Some(n) => n.to_string(),
             None => return Ok(()),
         };
 
-        let rows = self.visible_overlays();
-        let Some(row) = rows.get(self.selected_overlay) else {
+        let wanted = self.selected_overlay;
+        let mut index = 0;
+        let mut selected: Option<OverlayRow> = None;
+        self.for_each_visible_overlay(|name, enabled| {
+            if index == wanted {
+                selected = Some(OverlayRow {
+                    name: name.to_string(),
+                    enabled,
+                });
+            }
+            index += 1;
+        });
+        let Some(row) = selected else {
             self.set_status("No overlay selected.");
             return Ok(());
         };
 
         let new_enabled = !row.enabled;
-        let overlay_name = row.name.clone();
+        let overlay_name = row.name;
 
         // Surface shell errors in the status bar instead of crashing.
         if let Err(e) = self.backend.set_overlay(new_enabled, &overlay_name) {
@@ -425,20 +528,34 @@ impl App {
         &mut self,
         keep_target: Option<String>,
         keep_overlay: Option<String>,
-    ) -> io::Result<()> {
+    ) -> Result<()> {
         self.targets = self.backend.list()?;
         self.refresh_order();
 
         if let Some(name) = keep_target.as_ref() {
-            let indices = self.visible_target_indices();
-            if let Some(pos) = indices.iter().position(|&i| &self.target_order[i] == name) {
-                self.selected_target = pos;
+            let needle = SearchNeedle::new(&self.target_search);
+            let mut pos = 0;
+            for candidate in &self.target_order {
+                if self.target_visible(candidate, &needle) {
+                    if candidate == name {
+                        self.selected_target = pos;
+                        break;
+                    }
+                    pos += 1;
+                }
             }
         }
 
         if let Some(ref overlay_name) = keep_overlay {
-            let rows = self.visible_overlays();
-            if let Some(idx) = rows.iter().position(|r| r.name == *overlay_name) {
+            let mut position: Option<usize> = None;
+            let mut index = 0;
+            self.for_each_visible_overlay(|name, _enabled| {
+                if position.is_none() && name == overlay_name.as_str() {
+                    position = Some(index);
+                }
+                index += 1;
+            });
+            if let Some(idx) = position {
                 self.selected_overlay = idx;
             }
         }
@@ -447,8 +564,14 @@ impl App {
     }
 
     pub fn selected_overlay_line(&self) -> u16 {
-        let actionable = self.visible_overlays();
-        let enabled_count = actionable.iter().filter(|r| r.enabled).count();
+        let enabled_count = self.current_target().map_or(0, |target| {
+            let needle = SearchNeedle::new(&self.overlay_search);
+            target
+                .enabled
+                .iter()
+                .filter(|name| needle.matches(name))
+                .count()
+        });
 
         if self.selected_overlay < enabled_count {
             1u16 + self.selected_overlay as u16
@@ -476,21 +599,37 @@ impl App {
         }
     }
 
-    pub fn tick(&mut self) {
+    /// Returns true when an expired status was cleared (redraw).
+    pub fn tick(&mut self) -> bool {
         if self.status.is_empty() || self.status_persistent {
             self.status_expires_at = None;
-        } else {
-            match self.status_expires_at {
-                Some(expires_at) => {
-                    if Instant::now() >= expires_at {
-                        self.status.clear();
-                        self.status_expires_at = None;
-                    }
-                }
-                None => {
-                    self.status_expires_at = Some(Instant::now() + Duration::from_secs(3));
+            return false;
+        }
+        match self.status_expires_at {
+            Some(expires_at) => {
+                if Monotonic::now() >= expires_at {
+                    self.status.clear();
+                    self.status_expires_at = None;
+                    true
+                } else {
+                    false
                 }
             }
+            None => {
+                self.status_expires_at = Some(Monotonic::now() + Duration::from_secs(3));
+                false
+            }
+        }
+    }
+
+    /// Block budget until the status deadline; ~forever when none is pending.
+    pub fn poll_timeout(&self) -> Duration {
+        if self.status.is_empty() || self.status_persistent {
+            return Duration::from_secs(3600);
+        }
+        match self.status_expires_at {
+            Some(expires_at) => expires_at.saturating_duration_since(Monotonic::now()),
+            None => Duration::ZERO,
         }
     }
 
@@ -505,6 +644,10 @@ impl App {
 
     pub fn scroll_about_to_top(&mut self) {
         self.about_scroll = 0;
+    }
+
+    pub fn scroll_about_to_bottom(&mut self, max_scroll: u16) {
+        self.about_scroll = max_scroll;
     }
 
     pub fn scroll_about_down(&mut self, max_scroll: u16) {
@@ -611,7 +754,7 @@ mod tests {
         app.set_status("transient");
         app.tick();
         assert_eq!(app.status, "transient");
-        app.status_expires_at = Some(Instant::now() - Duration::from_secs(1));
+        app.status_expires_at = Some(Monotonic::now() - Duration::from_secs(1));
         app.tick();
         assert!(app.status.is_empty());
     }
@@ -730,7 +873,7 @@ mod tests {
 
     #[test]
     fn search_bar_hit_tests_last_drawn_area() {
-        use ratatui::layout::Rect;
+        use crate::ui::theme::Rect;
 
         let mut app = App::with_targets(fixture_targets());
         assert!(!app.search_bar_hit(5, 4), "no area drawn yet");
@@ -826,6 +969,17 @@ mod tests {
 
         app.overlay_search = "zzz".into();
         assert!(!app.search_has_matches());
+    }
+
+    #[test]
+    fn about_scroll_jumps_to_bottom() {
+        let mut app = App::empty();
+        app.scroll_about_down(20);
+        assert_eq!(app.about_scroll, 1, "single step moves one line");
+        app.scroll_about_to_bottom(20);
+        assert_eq!(app.about_scroll, 20, "G/End jumps straight to the bottom");
+        app.scroll_about_to_top();
+        assert_eq!(app.about_scroll, 0);
     }
 
     #[test]
